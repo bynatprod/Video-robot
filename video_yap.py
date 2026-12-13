@@ -23,24 +23,23 @@ SES_TONU = "en-US-ChristopherNeural"
 HIZ_AYARI = "+2%"
 TON_AYARI = "-2Hz"
 
-# 2) Video boyutu (16:9 yatay belgesel; dikey istersen GENISLIK=1080, YUKSEKLIK=1920 yap)
+# 2) Video boyutu (16:9 yatay belgesel)
 GENISLIK = 1920
 YUKSEKLIK = 1080
 FPS = 30
 
 # 3) Ses seviyeleri
-MUZIK_SES_SEVIYESI = 0.13   # Arka planda kısık atmosfer müziği
-EFEKT_SES_SEVIYESI = 0.30   # Olay ses efektleri
+MUZIK_SES_SEVIYESI = 0.13
+EFEKT_SES_SEVIYESI = 0.30
 
 # 4) Yavaş zoom ve geçiş efekti ayarları
-ZOOM_HIZI = 0.0008
-GECIS_SURESI = 0.6
+ZOOM_HIZI = 0.0007
+GECIS_SURESI = 0.5
 GECIS_EFEKTI = "fade"
 
-# 5) Maskeli anlatıcı klibi ayarları (malzemeler/anlatici.mp4 varsa devreye girer)
-ANLATICI_DOSYASI = MALZEME_KLASORU / "anlatici.mp4"
-ANLATICI_BASLANGIC_SN = 5.0   # Videonun başında kaç saniye görünsün
-ANLATICI_SONDA_KULLAN = True  # Videonun sonunda da kısa bir kapanış kesiti eklensin mi?
+# 5) Çoklu anlatıcı klipleri ayarları
+ANLATICI_KESIT_SURESI = 5.0   # Her anlatıcı kesitinin süresi (saniye)
+ANLATICI_SONDA_KULLAN = True  # Kapanışta da anlatıcı kesiti eklensin mi?
 
 # 6) Cümledeki kelimeler -> efekt dosya adı eşleşmesi
 OLAY_EFEKTLERI: dict[str, list[str]] = {
@@ -101,6 +100,26 @@ def dosya_bul(klasor: Path, temel_ad: str) -> Path | None:
         if aday.exists():
             return aday
     return None
+
+
+def anlatici_kliplerini_bul() -> list[Path]:
+    adaylar: list[Path] = []
+    if MALZEME_KLASORU.exists():
+        # Önce senin sabit anlatıcı klasörüne bak
+        sabit_klasor = MALZEME_KLASORU / "anlatici"
+        if sabit_klasor.exists():
+            adaylar.extend(sorted(sabit_klasor.glob("*.mp4")))
+        # Geriye dönük uyumluluk için malzemeler/ kökündeki anlatici*.mp4 dosyalarını da kontrol et
+        adaylar.extend(sorted(MALZEME_KLASORU.glob("anlatici*.mp4")))
+
+    benzersiz: list[Path] = []
+    gorulen: set[Path] = set()
+    for p in adaylar:
+        cozulmus = p.resolve()
+        if cozulmus not in gorulen:
+            gorulen.add(cozulmus)
+            benzersiz.append(p)
+    return benzersiz
 
 
 def freesound_ses_indir(arama_metni: str, kayit_adi: str, max_sure: float = 12.0) -> Path | None:
@@ -237,6 +256,18 @@ def klipleri_gecis_ile_birlestir(klipler: list[Path], cikti_yolu: Path, gecis_sn
         ], check=True)
         return
 
+    # Çok sayıda klipte (örneğin 60 görsel) tek devasa filter_complex yerine gruplar halinde birleştir
+    GRUP_BOYUTU = 15
+    if len(klipler) > GRUP_BOYUTU:
+        ara_klipler: list[Path] = []
+        for idx in range(0, len(klipler), GRUP_BOYUTU):
+            grup = klipler[idx:idx + GRUP_BOYUTU]
+            ara_cikti = PARCA_KLASORU / f"ara_grup_{idx // GRUP_BOYUTU}.mp4"
+            klipleri_gecis_ile_birlestir(grup, ara_cikti, gecis_sn, efekt)
+            ara_klipler.append(ara_cikti)
+        klipleri_gecis_ile_birlestir(ara_klipler, cikti_yolu, gecis_sn, efekt)
+        return
+
     girisler: list[str] = []
     for k in klipler:
         girisler += ["-i", str(k)]
@@ -245,7 +276,6 @@ def klipleri_gecis_ile_birlestir(klipler: list[Path], cikti_yolu: Path, gecis_sn
     onceki_etiket = "[0:v]"
     efektif_gecis = min(gecis_sn, 0.8)
 
-    # Her klibin süresini bulup geçiş offset'ini hesapla
     sureler = [ses_suresini_bul(k) for k in klipler]
     mevcut_offset = max(0.5, sureler[0] - efektif_gecis)
 
@@ -306,24 +336,33 @@ subprocess.run([
 toplam_sure = ses_suresini_bul(ses_dosyasi)
 secilen_muzik = uygun_muzigi_sec(metin)
 
-# 2. Görselleri bul ve yavaş zoom ile klibe çevir
+# 2. Görselleri bul
 gorseller = sorted(MALZEME_KLASORU.glob("*.jpg")) + sorted(MALZEME_KLASORU.glob("*.png"))
 if not gorseller:
     raise FileNotFoundError("malzemeler klasorunde .jpg veya .png gorsel bulunamadi!")
 
-anlatici_var = ANLATICI_DOSYASI.exists()
-giris_payi = min(ANLATICI_BASLANGIC_SN, max(2.0, toplam_sure * 0.2)) if anlatici_var else 0.0
-son_payi = min(4.0, max(2.0, toplam_sure * 0.15)) if (anlatici_var and ANLATICI_SONDA_KULLAN) else 0.0
-gorsel_toplam_hedef = max(3.0, toplam_sure - giris_payi - son_payi)
+anlatici_klipleri = anlatici_kliplerini_bul()
+anlatici_sayisi = len(anlatici_klipleri)
 
+# Anlatıcı kesit sürelerini toplam süreye oranla dengeli ayarla
+kesit_sayisi_toplam = 0
+if anlatici_sayisi > 0:
+    kesit_sayisi_toplam += anlatici_sayisi  # Giriş ve varsa ara kesitler
+    if ANLATICI_SONDA_KULLAN:
+        kesit_sayisi_toplam += 1
+
+her_kesit_sure = min(ANLATICI_KESIT_SURESI, max(2.5, (toplam_sure * 0.18) / max(1, kesit_sayisi_toplam)))
+anlatici_toplam_sure = her_kesit_sure * kesit_sayisi_toplam
+
+gorsel_toplam_hedef = max(3.0, toplam_sure - anlatici_toplam_sure)
 n = len(gorseller)
-efektif_gecis = min(GECIS_SURESI, 0.8) if n > 1 else 0.0
-her_gorsel_sure = max(2.5, (gorsel_toplam_hedef + (n - 1) * efektif_gecis) / n)
+efektif_gecis = min(GECIS_SURESI, 0.6) if n > 1 else 0.0
+her_gorsel_sure = max(2.0, (gorsel_toplam_hedef + (n - 1) * efektif_gecis) / n)
 kare_sayisi = int(her_gorsel_sure * FPS)
 
 gorsel_klipleri: list[Path] = []
 for i, gorsel in enumerate(gorseller):
-    parca = PARCA_KLASORU / f"gorsel_{i}.mp4"
+    parca = PARCA_KLASORU / f"gorsel_{i:03d}.mp4"
     vf = (
         f"scale={GENISLIK}:{YUKSEKLIK}:force_original_aspect_ratio=decrease,"
         f"pad={GENISLIK}:{YUKSEKLIK}:(ow-iw)/2:(oh-ih)/2:black,"
@@ -339,23 +378,57 @@ for i, gorsel in enumerate(gorseller):
     ], check=True)
     gorsel_klipleri.append(parca)
 
-gorsel_birlesik = CIKTI_KLASORU / "gorseller_birlesik.mp4"
-klipleri_gecis_ile_birlestir(gorsel_klipleri, gorsel_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+# 3. Görselleri ve çoklu anlatıcı kliplerini birleştir
+sahne_bloklari: list[Path] = []
 
-# 3. Maskeli anlatıcı klibi varsa girişte (ve isteğe bağlı sonda) ekle
-final_sahne_listesi: list[Path] = []
-if anlatici_var:
-    giris_klibi = anlatici_klibi_hazirla(ANLATICI_DOSYASI, PARCA_KLASORU / "anlatici_giris.mp4", giris_payi)
-    final_sahne_listesi.append(giris_klibi)
+if anlatici_sayisi == 0:
+    gorsel_birlesik = CIKTI_KLASORU / "gorseller_birlesik.mp4"
+    klipleri_gecis_ile_birlestir(gorsel_klipleri, gorsel_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+    sahne_bloklari.append(gorsel_birlesik)
+elif anlatici_sayisi == 1:
+    giris_klibi = anlatici_klibi_hazirla(anlatici_klipleri[0], PARCA_KLASORU / "anlatici_giris.mp4", her_kesit_sure)
+    gorsel_birlesik = CIKTI_KLASORU / "gorseller_birlesik.mp4"
+    klipleri_gecis_ile_birlestir(gorsel_klipleri, gorsel_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+    sahne_bloklari.extend([giris_klibi, gorsel_birlesik])
+    if ANLATICI_SONDA_KULLAN:
+        son_klibi = anlatici_klibi_hazirla(anlatici_klipleri[0], PARCA_KLASORU / "anlatici_son.mp4", her_kesit_sure)
+        sahne_bloklari.append(son_klibi)
+else:
+    # Birden fazla anlatıcı klibi varsa: ilkini başa koy, kalanları görsel blokların arasına serpiştir
+    giris_klibi = anlatici_klibi_hazirla(anlatici_klipleri[0], PARCA_KLASORU / "anlatici_0.mp4", her_kesit_sure)
+    sahne_bloklari.append(giris_klibi)
 
-final_sahne_listesi.append(gorsel_birlesik)
+    ara_anlaticilar = anlatici_klipleri[1:]
+    bolum_sayisi = len(ara_anlaticilar) + 1
+    blok_boyutu = max(1, len(gorseller) // bolum_sayisi)
 
-if anlatici_var and ANLATICI_SONDA_KULLAN:
-    son_klibi = anlatici_klibi_hazirla(ANLATICI_DOSYASI, PARCA_KLASORU / "anlatici_son.mp4", son_payi)
-    final_sahne_listesi.append(son_klibi)
+    for b_idx in range(bolum_sayisi):
+        basla = b_idx * blok_boyutu
+        bitir = len(gorseller) if b_idx == bolum_sayisi - 1 else (b_idx + 1) * blok_boyutu
+        alt_gorseller = gorsel_klipleri[basla:bitir]
+        if alt_gorseller:
+            alt_birlesik = PARCA_KLASORU / f"gorsel_blok_{b_idx}.mp4"
+            klipleri_gecis_ile_birlestir(alt_gorseller, alt_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+            sahne_bloklari.append(alt_birlesik)
+
+        if b_idx < len(ara_anlaticilar):
+            ara_klibi = anlatici_klibi_hazirla(
+                ara_anlaticilar[b_idx],
+                PARCA_KLASORU / f"anlatici_ara_{b_idx + 1}.mp4",
+                her_kesit_sure
+            )
+            sahne_bloklari.append(ara_klibi)
+
+    if ANLATICI_SONDA_KULLAN:
+        son_klibi = anlatici_klibi_hazirla(
+            anlatici_klipleri[-1],
+            PARCA_KLASORU / "anlatici_son.mp4",
+            her_kesit_sure
+        )
+        sahne_bloklari.append(son_klibi)
 
 birlesik_video = CIKTI_KLASORU / "sessiz_video.mp4"
-klipleri_gecis_ile_birlestir(final_sahne_listesi, birlesik_video, GECIS_SURESI, GECIS_EFEKTI)
+klipleri_gecis_ile_birlestir(sahne_bloklari, birlesik_video, GECIS_SURESI, GECIS_EFEKTI)
 
 # 4. Seslendirme + efektler + kısık fon müziğini birleştir
 final_video = CIKTI_KLASORU / "hazir_video.mp4"
