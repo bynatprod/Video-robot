@@ -1,0 +1,38 @@
+name: Hazir Video Uret
+
+on:
+  workflow_dispatch:
+
+jobs:
+  uretim:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dosyalari al
+        uses: actions/checkout@v4
+
+      - name: Video araclarini kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install edge-tts
+
+      - name: Videoyu uret
+        env:
+          FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY }}
+        run: python video_yap.py
+
+      - name: Kalici sesleri kaydet
+        run: |
+          git config user.name "video-robot"
+          git config user.email "robot@users.noreply.github.com"
+          git add malzemeler/efektler malzemeler/muzikler || true
+          if ! git diff --staged --quiet; then
+            git commit -m "Kalici sesler eklendi"
+            git push
+          fi
+
+      - name: Hazir videoyu indirmeye ac
+        uses: actions/upload-artifact@v4
+        with:
+          name: hazir-video
+          path: cikti/hazir_video.mp4
