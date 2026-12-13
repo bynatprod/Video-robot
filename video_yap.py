@@ -23,24 +23,24 @@ def log(mesaj: str) -> None:
     print(mesaj, flush=True)
 
 
-# 1) Gizem belgeseli anlatım stili için İngilizce ses ayarları
+# 1) Seslendirme ayarları
 SES_TONU = "en-US-ChristopherNeural"
 HIZ_AYARI = "+2%"
 TON_AYARI = "-2Hz"
 
-# 2) Video boyutu (16:9 yatay belgesel)
+# 2) Video boyut ve hız ayarları
 GENISLIK = 1920
 YUKSEKLIK = 1080
 FPS = 25
+X264_PRESET = "ultrafast"
+X264_CRF = "23"
 
 # 3) Ses seviyeleri
 MUZIK_SES_SEVIYESI = 0.13
 EFEKT_SES_SEVIYESI = 0.30
 
-# 4) Yavaş zoom ve geçiş efekti ayarları
-ZOOM_HIZI = 0.0006
-GECIS_SURESI = 0.5
-GECIS_EFEKTI = "fade"
+# 4) Yavaş yakınlaşma oranı (1.0 -> 1.12)
+MAKS_ZOOM = 1.12
 
 # 5) Çoklu anlatıcı klipleri ayarları
 ANLATICI_KESIT_SURESI = 5.0
@@ -89,8 +89,22 @@ if not metin:
 ses_dosyasi = CIKTI_KLASORU / "ses.mp3"
 
 
-def komut_calistir(komut: list[str], zaman_asimi: int = 600) -> None:
+def komut_calistir(komut: list[str], zaman_asimi: int = 240) -> None:
     subprocess.run(komut, check=True, timeout=zaman_asimi)
+
+
+def gecerli_video_mu(dosya_yolu: Path) -> bool:
+    if not dosya_yolu.exists() or dosya_yolu.stat().st_size < 1024:
+        return False
+    try:
+        komut = [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(dosya_yolu)
+        ]
+        cikti = subprocess.check_output(komut, timeout=15).decode().strip()
+        return float(cikti) > 0.2
+    except Exception:
+        return False
 
 
 def ses_suresini_bul(dosya_yolu: Path) -> float:
@@ -98,9 +112,8 @@ def ses_suresini_bul(dosya_yolu: Path) -> float:
         "ffprobe", "-v", "error", "-show_entries", "format=duration",
         "-of", "default=noprint_wrappers=1:nokey=1", str(dosya_yolu)
     ]
-    cikti = subprocess.check_output(komut, timeout=30).decode().strip()
-    sure = float(cikti)
-    return max(0.5, sure)
+    cikti = subprocess.check_output(komut, timeout=20).decode().strip()
+    return max(0.5, float(cikti))
 
 
 def dosya_bul(klasor: Path, temel_ad: str) -> Path | None:
@@ -146,7 +159,7 @@ def freesound_ses_indir(arama_metni: str, kayit_adi: str, max_sure: float = 12.0
             f"?query={sorgu}&fields=id,name,duration,previews&page_size=5&token={FREESOUND_API_KEY}"
         )
         req = Request(url, headers={"User-Agent": "VideoRobot/1.0"})
-        with urlopen(req, timeout=15) as resp:
+        with urlopen(req, timeout=12) as resp:
             veri = json.loads(resp.read().decode("utf-8"))
 
         sonuclar = veri.get("results", [])
@@ -173,13 +186,13 @@ def freesound_ses_indir(arama_metni: str, kayit_adi: str, max_sure: float = 12.0
             return None
 
         ses_req = Request(ses_url, headers={"User-Agent": "VideoRobot/1.0"})
-        with urlopen(ses_req, timeout=20) as ses_resp:
+        with urlopen(ses_req, timeout=15) as ses_resp:
             hedef_dosya.write_bytes(ses_resp.read())
 
         if hedef_dosya.exists() and hedef_dosya.stat().st_size > 500:
             return hedef_dosya
     except Exception as exc:
-        log(f"Freesound indirme atlandi ({arama_metni}): {exc}")
+        log(f"Freesound atlandi ({arama_metni}): {exc}")
 
     return None
 
@@ -235,81 +248,86 @@ def cumle_icin_efekt_sec(cumle: str) -> Path | None:
 
 async def seslendir(yazi: str, cikti_yolu: Path, ses: str, hiz: str, ton: str) -> None:
     ileti = edge_tts.Communicate(yazi, ses, rate=hiz, pitch=ton)
-    await asyncio.wait_for(ileti.save(str(cikti_yolu)), timeout=45)
+    await asyncio.wait_for(ileti.save(str(cikti_yolu)), timeout=30)
+
+
+def gorsel_klibi_uret(gorsel: Path, hedef: Path, sure_sn: float) -> None:
+    if gecerli_video_mu(hedef):
+        return
+
+    # Görseli 1.12x büyütüp süre boyunca yavaşça merkeze yakınlaşarak kırpar (zoompan'dan çok daha hızlı ve stabil)
+    buyuk_g = int(GENISLIK * MAKS_ZOOM)
+    buyuk_y = int(YUKSEKLIK * MAKS_ZOOM)
+    # Çift sayı olmasını garantiye al
+    buyuk_g += buyuk_g % 2
+    buyuk_y += buyuk_y % 2
+
+    sure_safe = max(1.0, sure_sn)
+    vf = (
+        f"scale={buyuk_g}:{buyuk_y}:force_original_aspect_ratio=increase,"
+        f"crop={buyuk_g}:{buyuk_y}:(iw-{buyuk_g})/2:(ih-{buyuk_y})/2,"
+        f"crop=w='{GENISLIK}+({buyuk_g}-{GENISLIK})*(1-min(t/{sure_safe:.2f},1))':"
+        f"h='{YUKSEKLIK}+({buyuk_y}-{YUKSEKLIK})*(1-min(t/{sure_safe:.2f},1))':"
+        f"x='(iw-ow)/2':y='(ih-oh)/2':exact=1,"
+        f"scale={GENISLIK}:{YUKSEKLIK}:flags=bilinear,"
+        f"fps={FPS},format=yuv420p"
+    )
+
+    komut_calistir([
+        "ffmpeg", "-y", "-loglevel", "error", "-threads", "2",
+        "-loop", "1", "-t", f"{sure_safe:.2f}", "-i", str(gorsel),
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", X264_PRESET, "-crf", X264_CRF,
+        str(hedef)
+    ], zaman_asimi=120)
 
 
 def anlatici_klibi_hazirla(kaynak: Path, hedef: Path, sure_sn: float) -> Path:
+    if gecerli_video_mu(hedef):
+        return hedef
+
     vf = (
         f"scale={GENISLIK}:{YUKSEKLIK}:force_original_aspect_ratio=decrease,"
         f"pad={GENISLIK}:{YUKSEKLIK}:(ow-iw)/2:(oh-ih)/2:black,"
         f"fps={FPS},format=yuv420p"
     )
     komut_calistir([
-        "ffmpeg", "-y", "-loglevel", "warning",
+        "ffmpeg", "-y", "-loglevel", "error", "-threads", "2",
         "-stream_loop", "-1",
         "-i", str(kaynak),
-        "-t", f"{sure_sn:.2f}",
+        "-t", f"{max(1.0, sure_sn):.2f}",
         "-vf", vf,
         "-an",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:v", "libx264", "-preset", X264_PRESET, "-crf", X264_CRF,
         str(hedef)
-    ], zaman_asimi=300)
+    ], zaman_asimi=120)
     return hedef
 
 
-def klipleri_gecis_ile_birlestir(klipler: list[Path], cikti_yolu: Path, gecis_sn: float, efekt: str) -> None:
+def klipleri_hizli_birlestir(klipler: list[Path], cikti_yolu: Path) -> None:
     if not klipler:
         raise ValueError("Birlestirilecek klip listesi bos!")
 
     if len(klipler) == 1:
         komut_calistir([
-            "ffmpeg", "-y", "-loglevel", "warning",
+            "ffmpeg", "-y", "-loglevel", "error",
             "-i", str(klipler[0]),
             "-c:v", "copy", str(cikti_yolu)
-        ], zaman_asimi=180)
+        ], zaman_asimi=120)
         return
 
-    GRUP_BOYUTU = 10
-    if len(klipler) > GRUP_BOYUTU:
-        ara_klipler: list[Path] = []
-        for idx in range(0, len(klipler), GRUP_BOYUTU):
-            grup = klipler[idx:idx + GRUP_BOYUTU]
-            ara_cikti = PARCA_KLASORU / f"ara_grup_{idx // GRUP_BOYUTU}.mp4"
-            log(f"Ara grup birlestiriliyor ({idx + 1}-{min(idx + GRUP_BOYUTU, len(klipler))}/{len(klipler)})...")
-            klipleri_gecis_ile_birlestir(grup, ara_cikti, gecis_sn, efekt)
-            ara_klipler.append(ara_cikti)
-        klipleri_gecis_ile_birlestir(ara_klipler, cikti_yolu, gecis_sn, efekt)
-        return
-
-    girisler: list[str] = []
-    for k in klipler:
-        girisler += ["-i", str(k)]
-
-    filtre_parcalari: list[str] = []
-    onceki_etiket = "[0:v]"
-    sureler = [ses_suresini_bul(k) for k in klipler]
-
-    efektif_gecis = min(gecis_sn, 0.5)
-    mevcut_sure = sureler[0]
-
-    for idx in range(1, len(klipler)):
-        gecis_bu_adim = min(efektif_gecis, max(0.1, sureler[idx - 1] * 0.25), max(0.1, sureler[idx] * 0.25))
-        offset = max(0.1, mevcut_sure - gecis_bu_adim)
-        sonraki_etiket = f"[v{idx}]"
-        filtre_parcalari.append(
-            f"{onceki_etiket}[{idx}:v]xfade=transition={efekt}:duration={gecis_bu_adim:.2f}:offset={offset:.2f}{sonraki_etiket}"
-        )
-        onceki_etiket = sonraki_etiket
-        mevcut_sure = offset + sureler[idx]
+    liste_dosyasi = PARCA_KLASORU / f"liste_{cikti_yolu.stem}.txt"
+    with liste_dosyasi.open("w", encoding="utf-8") as f:
+        for k in klipler:
+            f.write(f"file '{k.resolve()}'\n")
 
     komut_calistir([
-        "ffmpeg", "-y", "-loglevel", "warning",
-        *girisler,
-        "-filter_complex", ";".join(filtre_parcalari),
-        "-map", onceki_etiket,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "concat", "-safe", "0",
+        "-i", str(liste_dosyasi),
+        "-c:v", "copy",
         str(cikti_yolu)
-    ], zaman_asimi=600)
+    ], zaman_asimi=180)
 
 
 # 1. Cümleleri seslendir ve olaylara göre efekt zamanlamasını çıkar
@@ -348,17 +366,17 @@ with ses_liste.open("w", encoding="utf-8") as f:
         f.write(f"file '{p.resolve()}'\n")
 
 komut_calistir([
-    "ffmpeg", "-y", "-loglevel", "warning",
+    "ffmpeg", "-y", "-loglevel", "error",
     "-f", "concat", "-safe", "0",
     "-i", str(ses_liste), "-c:a", "libmp3lame", "-q:a", "2",
     str(ses_dosyasi)
-], zaman_asimi=240)
+], zaman_asimi=180)
 
 toplam_sure = ses_suresini_bul(ses_dosyasi)
 log(f"Toplam seslendirme suresi: {toplam_sure:.2f} sn")
 secilen_muzik = uygun_muzigi_sec(metin)
 
-# 2. Görselleri bul
+# 2. Görselleri bul ve kliplere dönüştür
 gorseller = sorted(MALZEME_KLASORU.glob("*.jpg")) + sorted(MALZEME_KLASORU.glob("*.png"))
 if not gorseller:
     raise FileNotFoundError("malzemeler klasorunde .jpg veya .png gorsel bulunamadi!")
@@ -379,26 +397,12 @@ anlatici_toplam_sure = her_kesit_sure * kesit_sayisi_toplam
 
 gorsel_toplam_hedef = max(3.0, toplam_sure - anlatici_toplam_sure)
 n = len(gorseller)
-efektif_gecis = min(GECIS_SURESI, 0.5) if n > 1 else 0.0
-her_gorsel_sure = max(2.0, (gorsel_toplam_hedef + (n - 1) * efektif_gecis) / n)
-kare_sayisi = max(25, int(her_gorsel_sure * FPS))
+her_gorsel_sure = max(2.0, gorsel_toplam_hedef / n)
 
 gorsel_klipleri: list[Path] = []
 for i, gorsel in enumerate(gorseller):
     parca = PARCA_KLASORU / f"gorsel_{i:03d}.mp4"
-    vf = (
-        f"scale={GENISLIK}:{YUKSEKLIK}:force_original_aspect_ratio=decrease,"
-        f"pad={GENISLIK}:{YUKSEKLIK}:(ow-iw)/2:(oh-ih)/2:black,"
-        f"zoompan=z='min(zoom+{ZOOM_HIZI},1.20)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={kare_sayisi}:s={GENISLIK}x{YUKSEKLIK}:fps={FPS},"
-        f"format=yuv420p"
-    )
-    komut_calistir([
-        "ffmpeg", "-y", "-loglevel", "warning",
-        "-loop", "1", "-t", f"{her_gorsel_sure:.2f}", "-i", str(gorsel),
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        str(parca)
-    ], zaman_asimi=300)
+    gorsel_klibi_uret(gorsel, parca, her_gorsel_sure)
     gorsel_klipleri.append(parca)
     log(f"Gorsel klibi hazirlandi: {i + 1}/{n} ({gorsel.name})")
 
@@ -407,12 +411,12 @@ sahne_bloklari: list[Path] = []
 
 if anlatici_sayisi == 0:
     gorsel_birlesik = CIKTI_KLASORU / "gorseller_birlesik.mp4"
-    klipleri_gecis_ile_birlestir(gorsel_klipleri, gorsel_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+    klipleri_hizli_birlestir(gorsel_klipleri, gorsel_birlesik)
     sahne_bloklari.append(gorsel_birlesik)
 elif anlatici_sayisi == 1:
     giris_klibi = anlatici_klibi_hazirla(anlatici_klipleri[0], PARCA_KLASORU / "anlatici_giris.mp4", her_kesit_sure)
     gorsel_birlesik = CIKTI_KLASORU / "gorseller_birlesik.mp4"
-    klipleri_gecis_ile_birlestir(gorsel_klipleri, gorsel_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+    klipleri_hizli_birlestir(gorsel_klipleri, gorsel_birlesik)
     sahne_bloklari.extend([giris_klibi, gorsel_birlesik])
     if ANLATICI_SONDA_KULLAN:
         son_klibi = anlatici_klibi_hazirla(anlatici_klipleri[0], PARCA_KLASORU / "anlatici_son.mp4", her_kesit_sure)
@@ -431,7 +435,7 @@ else:
         alt_gorseller = gorsel_klipleri[basla:bitir]
         if alt_gorseller:
             alt_birlesik = PARCA_KLASORU / f"gorsel_blok_{b_idx}.mp4"
-            klipleri_gecis_ile_birlestir(alt_gorseller, alt_birlesik, GECIS_SURESI, GECIS_EFEKTI)
+            klipleri_hizli_birlestir(alt_gorseller, alt_birlesik)
             sahne_bloklari.append(alt_birlesik)
 
         if b_idx < len(ara_anlaticilar):
@@ -452,14 +456,14 @@ else:
 
 birlesik_video = CIKTI_KLASORU / "sessiz_video.mp4"
 log("Tum sahne bloklari birlestiriliyor...")
-klipleri_gecis_ile_birlestir(sahne_bloklari, birlesik_video, GECIS_SURESI, GECIS_EFEKTI)
+klipleri_hizli_birlestir(sahne_bloklari, birlesik_video)
 
 # 4. Seslendirme + efektler + kısık fon müziğini birleştir
 final_video = CIKTI_KLASORU / "hazir_video.mp4"
 log("Seslendirme, efektler ve muzik birlestiriliyor...")
 
 komut_ses = [
-    "ffmpeg", "-y", "-loglevel", "warning",
+    "ffmpeg", "-y", "-loglevel", "error", "-threads", "2",
     "-i", str(birlesik_video),
     "-i", str(ses_dosyasi),
 ]
@@ -499,7 +503,7 @@ komut_ses += [
     str(final_video)
 ]
 
-komut_calistir(komut_ses, zaman_asimi=300)
+komut_calistir(komut_ses, zaman_asimi=180)
 
 # 5. Beğenip listelediğin indirilen sesleri kalıcı klasörlere taşı
 kalici_liste_dosyasi = MALZEME_KLASORU / "kalici_sesler.txt"
